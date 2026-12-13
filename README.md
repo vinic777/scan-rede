@@ -1,5 +1,7 @@
 # Scan da Rede Local
 
+**Versão atual: 2.0** · [ver versões](#versões)
+
 Script em Python que audita a sua rede doméstica e gera um relatório gráfico (HTML/PDF).
 
 Não precisa instalar nada: usa só a biblioteca padrão do Python.
@@ -12,6 +14,7 @@ Não precisa instalar nada: usa só a biblioteca padrão do Python.
 
 - Descobre o endereço do **roteador** (gateway) e o IP do seu computador
 - Lista os **dispositivos conectados** (IP, MAC, nome e tipo provável)
+- **Identifica cada aparelho** (v2.0): fabricante pelo MAC, nome e modelo anunciados pelo aparelho (mDNS/Bonjour), serviços (Chromecast, AirPlay, impressão...), sistema provável pelo TTL (Android, iOS, Windows) e marca (Samsung, Xiaomi, Motorola, Apple...)
 - Verifica as **portas abertas** no roteador e em cada aparelho
 - Mostra as **portas em uso no seu computador** e o programa responsável por cada uma
 - Analisa as **redes Wi-Fi próximas**: canais, sinal, segurança, interferência na sua rede e sugestão de canal
@@ -36,6 +39,7 @@ No Windows, se o comando `python` não funcionar, use `py scan_rede_simples.py`.
 | `--rapido`     | verifica as portas apenas do roteador            |
 | `--sem-wifi`   | pula a análise das redes Wi-Fi                   |
 | `--sem-abrir`  | não abre o relatório no navegador ao terminar    |
+| `--sem-internet` | não baixa a lista de fabricantes (usa a cópia guardada, se houver) |
 
 Ao final, são gerados na pasta:
 
@@ -46,6 +50,23 @@ Ao final, são gerados na pasta:
 
 Para listar as redes Wi-Fi, o Windows exige permissão de localização:
 **Configurações > Privacidade e segurança > Localização >** ative *"Permitir que aplicativos da área de trabalho acessem sua localização"*.
+
+### Lista de fabricantes
+
+Na primeira execução, o script baixa a lista pública de fabricantes de placas de rede (do projeto [Wireshark](https://www.wireshark.org/) ou do IEEE) e guarda uma cópia em `~/.scan_rede`. Ela é atualizada a cada 90 dias. Nenhum dado da sua rede é enviado.
+
+### Limites da identificação
+
+- Celulares modernos usam **MAC privado** (aleatório), que esconde o fabricante. Nesses casos a identificação depende do nome e dos serviços que o aparelho anuncia, e às vezes só dá para saber que é um celular.
+- O modelo exato só aparece quando o próprio aparelho o informa (comum em iPhones e Macs).
+- O script **não mostra os sites que os aparelhos acessam**: esse tráfego não passa pelo seu computador, e interceptar a comunicação de terceiros sem consentimento é crime (Lei 9.296/96, art. 10). Para acompanhar os seus próprios aparelhos, use um DNS com painel, como NextDNS, AdGuard DNS ou Pi-hole.
+
+## Versões
+
+| Versão | O que mudou | Onde |
+|--------|-------------|------|
+| **2.0** | Identificação dos aparelhos: fabricante, marca, sistema, modelo e serviços | branch [`main`](https://github.com/vinic777/scan-rede/tree/main) |
+| **1.0** | Scan da rede, portas, redes Wi-Fi e relatório gráfico em HTML/PDF | branch [`v1`](https://github.com/vinic777/scan-rede/tree/v1) |
 
 ## Aviso
 

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-scan_rede_simples.py
+scan_rede_simples.py  —  versão 2.0
 Descobre na sua rede local:
   1. O endereço do roteador (gateway) e o seu IP
-  2. Os dispositivos conectados (IP, MAC, nome)
+  2. Os dispositivos conectados (IP, MAC, nome) e o que cada um é: fabricante,
+     marca, sistema (Android, iOS, Windows...), modelo e serviços (v2.0)
   3. As portas abertas no roteador e nos dispositivos
   4. As portas que o SEU computador está usando (com o programa responsável)
   5. As redes Wi-Fi próximas e como elas interferem na sua (canais, sinal,
@@ -18,6 +19,7 @@ Uso:
     python scan_rede_simples.py --rapido   -> pula o scan de portas dos dispositivos
     python scan_rede_simples.py --sem-wifi -> pula a análise das redes Wi-Fi
     python scan_rede_simples.py --sem-abrir -> não abre o navegador no fim
+    python scan_rede_simples.py --sem-internet -> não baixa a lista de fabricantes
 
 No fim, gera dois arquivos na pasta:
   relatorio_rede_DATA.txt   (texto)
@@ -27,18 +29,23 @@ No fim, gera dois arquivos na pasta:
 Use apenas na sua própria rede.
 """
 
+import csv
 import html
 import ipaddress
 import os
+import random
 import platform
 import re
 import socket
+import struct
 import subprocess
 import sys
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import webbrowser
 
+VERSAO = "2.0"
 WINDOWS = platform.system() == "Windows"
 ENC = "oem" if WINDOWS else "utf-8"
 
@@ -53,7 +60,7 @@ PORTAS_COMUNS = {
     7547: "TR-069 (operadora)", 8000: "HTTP alternativo", 8008: "Chromecast",
     8080: "HTTP alternativo", 8443: "HTTPS alternativo", 8009: "Chromecast",
     9100: "Impressora (RAW)", 37777: "DVR/Câmera", 49152: "UPnP",
-    62078: "iPhone (sincronização)",
+    62078: "iPhone (sincronização)", 7000: "AirPlay (Apple)",
 }
 
 PORTAS_DE_RISCO = {21, 23, 445, 3389, 5555, 7547}
@@ -98,7 +105,8 @@ def pingar(ip):
         cmd = ["ping", "-n", "1", "-w", "600", ip]
     else:
         cmd = ["ping", "-c", "1", "-W", "1", ip]
-    return "ttl=" in rodar(cmd).lower()
+    m = re.search(r"ttl[=:](\d+)", rodar(cmd), re.I)
+    return int(m.group(1)) if m else None
 
 
 def tabela_arp():
@@ -346,27 +354,283 @@ def endereco_publico(end):
     return ip.is_global and ip.version == 4
 
 
-def tipo_dispositivo(d, gw, meu):
+URLS_FABRICANTES = [
+    "https://www.wireshark.org/download/automated/data/manuf",
+    "https://standards-oui.ieee.org/oui/oui.csv",
+]
+PASTA_DADOS = os.path.join(os.path.expanduser("~"), ".scan_rede")
+ARQ_FABRICANTES = os.path.join(PASTA_DADOS, "fabricantes.txt")
+
+
+def _limpar_fabricante(nome):
+    sufixo = (r"[,.]?\s*\b(Co\.?|Ltd\.?|Inc\.?|Corporation|Corp\.?|Corporate|LLC|GmbH|S\.?A\.?|"
+              r"Limited|Technologies|Technology|Electronics|Communications?|Trading|Mobile)\.?,?\s*$")
+    nome, anterior = nome.strip(), None
+    while nome != anterior:
+        anterior, nome = nome, re.sub(sufixo, "", nome, flags=re.I).strip(" ,.")
+    return (nome or anterior)[:40]
+
+
+def carregar_fabricantes(usar_internet=True):
+    """Tabela {prefixo MAC de 6 dígitos: fabricante}. Baixa a lista uma vez e guarda em
+    ~/.scan_rede (atualiza a cada 90 dias). Sem internet, usa a cópia guardada."""
+    antiga = (not os.path.exists(ARQ_FABRICANTES) or
+              datetime.now().timestamp() - os.path.getmtime(ARQ_FABRICANTES) > 90 * 86400)
+    if antiga and usar_internet:
+        for url in URLS_FABRICANTES:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 scan_rede"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    texto = r.read().decode("utf-8", errors="ignore")
+                tabela = _ler_fabricantes(texto)
+                if len(tabela) > 1000:
+                    os.makedirs(PASTA_DADOS, exist_ok=True)
+                    with open(ARQ_FABRICANTES, "w", encoding="utf-8") as f:
+                        f.writelines(f"{k}\t{v}\n" for k, v in tabela.items())
+                    return tabela
+            except Exception:
+                continue
+    if os.path.exists(ARQ_FABRICANTES):
+        with open(ARQ_FABRICANTES, encoding="utf-8") as f:
+            return dict(l.rstrip("\n").split("\t", 1) for l in f if "\t" in l)
+    return {}
+
+
+def _ler_fabricantes(texto):
+    tabela = {}
+    if texto.startswith("Registry,"):                      # formato IEEE (CSV)
+        for linha in csv.reader(texto.splitlines()[1:]):
+            if len(linha) >= 3 and len(linha[1]) == 6:
+                tabela[linha[1].upper()] = _limpar_fabricante(linha[2])
+        return tabela
+    for linha in texto.splitlines():                       # formato Wireshark
+        if not linha or linha.startswith("#"):
+            continue
+        partes = linha.split("\t")
+        prefixo = partes[0].strip()
+        if "/" in prefixo or len(partes) < 2:
+            continue
+        chave = prefixo.replace(":", "").replace("-", "").upper()
+        if len(chave) != 6:
+            continue
+        nome = partes[2] if len(partes) > 2 and partes[2].strip() else partes[1]
+        tabela[chave] = _limpar_fabricante(nome)
+    return tabela
+
+
+def fabricante_do_mac(mac, tabela):
+    if not mac or mac == "—":
+        return ""
+    if mac_aleatorio(mac):
+        return "oculto (MAC privado)"
+    return tabela.get(mac.replace(":", "")[:6].upper(), "")
+
+
+# --- mDNS (o "Bonjour"): muitos aparelhos dizem o próprio nome e os serviços que oferecem
+def _dns_nome(nome):
+    return b"".join(bytes([len(p)]) + p.encode() for p in nome.split(".") if p) + b"\0"
+
+
+def _dns_pergunta(nome, tipo):
+    return struct.pack(">HHHHHH", random.randint(1, 65535), 0, 1, 0, 0, 0) + \
+        _dns_nome(nome) + struct.pack(">HH", tipo, 1)
+
+
+def _ler_nome(dados, pos, prof=0):
+    partes = []
+    while pos < len(dados) and prof < 15:
+        n = dados[pos]
+        if n == 0:
+            return ".".join(partes), pos + 1
+        if n & 0xC0 == 0xC0:
+            ptr = ((n & 0x3F) << 8) | dados[pos + 1]
+            resto, _ = _ler_nome(dados, ptr, prof + 1)
+            if resto:
+                partes.append(resto)
+            return ".".join(partes), pos + 2
+        partes.append(dados[pos + 1:pos + 1 + n].decode("utf-8", errors="ignore"))
+        pos += 1 + n
+    return ".".join(partes), pos
+
+
+def _dns_registros(dados):
+    """Lista de (nome, tipo, valor) de uma resposta DNS."""
+    regs = []
+    try:
+        qd, an, ns, ar = struct.unpack(">4H", dados[4:12])
+        pos = 12
+        for _ in range(qd):
+            _, pos = _ler_nome(dados, pos)
+            pos += 4
+        for _ in range(an + ns + ar):
+            nome, pos = _ler_nome(dados, pos)
+            tipo, _, _, tam = struct.unpack(">HHIH", dados[pos:pos + 10])
+            pos += 10
+            ini, pos = pos, pos + tam
+            valor = None
+            if tipo == 12:                                  # PTR
+                valor, _ = _ler_nome(dados, ini)
+            elif tipo == 33:                                # SRV
+                valor, _ = _ler_nome(dados, ini + 6)
+            elif tipo == 16:                                # TXT
+                valor, i = [], ini
+                while i < pos:
+                    n = dados[i]
+                    valor.append(dados[i + 1:i + 1 + n].decode("utf-8", errors="ignore"))
+                    i += 1 + n
+            regs.append((nome, tipo, valor))
+    except Exception:
+        pass
+    return regs
+
+
+def consultar_mdns(ip, espera=1.2):
+    """Pergunta ao aparelho (mDNS unicast) o nome, os serviços e o modelo."""
+    info = {"nome": "", "servicos": set(), "modelo": ""}
+    reverso = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+    perguntas = [(reverso, 12), ("_services._dns-sd._udp.local", 12)]
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.3)
+    except OSError:
+        return info
+
+    def ouvir(tempo):
+        fim = datetime.now().timestamp() + tempo
+        while datetime.now().timestamp() < fim:
+            try:
+                dados, origem = s.recvfrom(9000)
+            except (socket.timeout, OSError):
+                continue
+            if origem[0] != ip:
+                continue
+            for nome, tipo, valor in _dns_registros(dados):
+                if tipo == 12 and nome.endswith("in-addr.arpa") and valor:
+                    info["nome"] = valor.replace(".local", "").rstrip(".")
+                elif tipo == 12 and nome.startswith("_services._dns-sd") and valor:
+                    info["servicos"].add(valor.split(".")[0])
+                elif tipo == 12 and valor and nome.startswith("_"):
+                    info["servicos"].add(nome.split(".")[0])
+                elif tipo == 16 and valor:
+                    for item in valor:
+                        if item.lower().startswith(("model=", "md=", "am=")):
+                            info["modelo"] = info["modelo"] or item.split("=", 1)[1]
+                        elif item.lower().startswith("fn=") and not info["nome"]:
+                            info["nome"] = item.split("=", 1)[1]
+    try:
+        for nome, tipo in perguntas:
+            s.sendto(_dns_pergunta(nome, tipo), (ip, 5353))
+        ouvir(espera)
+        if info["nome"] and not info["modelo"]:             # Apple publica o modelo aqui
+            s.sendto(_dns_pergunta(f"{info['nome']}._device-info._tcp.local", 16), (ip, 5353))
+            ouvir(0.6)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return info
+
+
+SERVICOS_MDNS = {
+    "_googlecast": "Chromecast/Google TV", "_androidtvremote2": "Android TV",
+    "_airplay": "AirPlay", "_raop": "AirPlay (áudio)", "_companion-link": "Apple Continuidade",
+    "_apple-mobdev2": "Sincronização Apple", "_hap": "HomeKit", "_homekit": "HomeKit",
+    "_spotify-connect": "Spotify Connect", "_ipp": "Impressão", "_ipps": "Impressão",
+    "_printer": "Impressão", "_pdl-datastream": "Impressão", "_scanner": "Scanner",
+    "_uscan": "Scanner", "_amzn-wplay": "Amazon (Fire TV/Echo)", "_smb": "Compartilhamento",
+    "_workstation": "Computador", "_http": "Página web", "_rtsp": "Vídeo (RTSP)",
+    "_sleep-proxy": "Apple (sleep proxy)", "_device-info": "", "_adisk": "Backup Apple",
+}
+
+MARCAS_NOME = [
+    (r"iphone", "Apple"), (r"ipad", "Apple"), (r"macbook|imac|mac-?mini|\bmac\b", "Apple"),
+    (r"galaxy|samsung|\bsm-[a-z]\d", "Samsung"), (r"redmi|xiaomi|poco|\bmi-?\d", "Xiaomi"),
+    (r"moto[\s_-]|motorola|\bmoto\b", "Motorola"), (r"oneplus", "OnePlus"),
+    (r"realme", "Realme"), (r"pixel", "Google"), (r"huawei|honor", "Huawei"),
+    (r"lg-|\blg\b", "LG"), (r"asus", "ASUS"), (r"nokia", "Nokia"), (r"positivo", "Positivo"),
+    (r"desktop-|laptop-|notebook", "PC Windows"), (r"android", "Android"),
+]
+
+
+def marca_pelo_nome(texto):
+    for padrao, marca in MARCAS_NOME:
+        if re.search(padrao, texto, re.I):
+            return marca
+    return ""
+
+
+def sistema_pelo_ttl(ttl):
+    if not ttl:
+        return ""
+    if ttl <= 64:
+        return "Linux/Android/iOS"
+    if ttl <= 128:
+        return "Windows"
+    return "equipamento de rede"
+
+
+def identificar(d, gw, meu):
+    """Preenche tipo, marca, sistema e detalhes a partir de todas as pistas."""
     p = set(d["portas"] or [])
+    serv = d.get("servicos", set())
+    texto = f"{d['nome']} {d.get('modelo', '')}".lower()
+    fab = d.get("fabricante", "")
+    fab_l = fab.lower()
+    privado = d["mac"] != "—" and mac_aleatorio(d["mac"])
+    marca = marca_pelo_nome(texto) or ("" if fab.startswith("oculto") else fab)
+    sistema = sistema_pelo_ttl(d.get("ttl"))
+
+    apple = (62078 in p or "apple" in fab_l or marca == "Apple" or
+             serv & {"_companion-link", "_apple-mobdev2", "_raop", "_airplay", "_hap", "_adisk"})
+    android = marca in ("Samsung", "Xiaomi", "Motorola", "OnePlus", "Realme", "Google",
+                        "Huawei", "Android") or 5555 in p
+
     if d["ip"] == gw:
-        return "Roteador"
-    if d["ip"] == meu:
-        return "Este computador"
-    if p & {554, 37777}:
-        return "Câmera / DVR"
-    if p & {9100, 631, 515}:
-        return "Impressora"
-    if p & {8008, 8009}:
-        return "TV / Chromecast"
-    if 62078 in p:
-        return "iPhone / iPad"
-    if 5555 in p:
-        return "Android (ADB ligado)"
-    if p & {445, 139, 3389}:
-        return "Computador"
-    if d["mac"] != "—" and mac_aleatorio(d["mac"]):
-        return "Celular / tablet"
-    return "Outro"
+        tipo = "Roteador"
+    elif d["ip"] == meu:
+        tipo, sistema = "Este computador", "Windows" if WINDOWS else "Linux"
+    elif p & {554, 37777} or "_rtsp" in serv or re.search(r"hikvision|dahua|intelbras|ezviz|tp-link.*cam|tapo", f"{fab_l} {texto}") and 554 in p:
+        tipo = "Câmera / DVR"
+    elif p & {9100, 631, 515} or serv & {"_ipp", "_ipps", "_printer", "_pdl-datastream"} or \
+            re.search(r"epson|brother|canon|hewlett|\bhp\b|lexmark|kyocera", fab_l):
+        tipo = "Impressora"
+    elif p & {8008, 8009} or serv & {"_googlecast", "_androidtvremote2", "_amzn-wplay"} or \
+            re.search(r"\btv\b|roku|chromecast|fire ?tv|bravia|smart ?tv", texto):
+        tipo = "TV / streaming"
+    elif apple:
+        if "ipad" in texto:
+            tipo = "iPad"
+        elif re.search(r"macbook|imac|mac-?mini|\bmac\b", texto) or "_adisk" in serv:
+            tipo = "Mac"
+        elif re.search(r"appletv|apple tv", texto):
+            tipo = "TV / streaming"
+        else:
+            tipo = "iPhone"
+        sistema = "iPadOS" if tipo == "iPad" else "macOS" if tipo == "Mac" else \
+            "tvOS" if tipo == "TV / streaming" else "iOS"
+        marca = "Apple"
+    elif android:
+        tipo = "Android (ADB ligado)" if 5555 in p else "Celular Android"
+        sistema = "Android"
+    elif p & {445, 139, 3389} or "_workstation" in serv or (d.get("ttl") or 0) in range(65, 129) \
+            or marca == "PC Windows":
+        tipo = "Computador"
+    elif privado:
+        tipo = "Celular / tablet"
+    else:
+        tipo = "Outro"
+
+    if tipo == "Celular / tablet" and d.get("ttl"):
+        sistema = "Android ou iOS"
+    elif tipo in ("Câmera / DVR", "Impressora", "Roteador") and (d.get("ttl") or 0) <= 64 and d.get("ttl"):
+        sistema = "Linux (embarcado)"
+    elif tipo == "TV / streaming" and sistema == "Linux/Android/iOS":
+        sistema = "Android TV / Linux"
+    if marca == "PC Windows":
+        marca = ""
+    d["tipo"], d["marca"], d["sistema"] = tipo, marca, sistema
+    d["servicos_txt"] = ", ".join(sorted({SERVICOS_MDNS.get(s, s.lstrip("_")) for s in serv
+                                          if SERVICOS_MDNS.get(s, s) != ""}))
 
 
 def agrupar_portas_locais(lista):
@@ -470,8 +734,9 @@ def gerar_alertas(d):
         if disp["ip"] == gw and 80 in p:
             a.append(("info", "Painel do roteador acessível pela rede",
                       f"Entre em http://{gw} e garanta que a senha do painel não é a de fábrica."))
-    celulares = sum(1 for x in d["dispositivos"] if x["tipo"] == "Celular / tablet")
-    outros = sum(1 for x in d["dispositivos"] if x["tipo"] == "Outro")
+    celulares = sum(1 for x in d["dispositivos"] if x["tipo"] == "Celular / tablet"
+                    and not x.get("nome"))
+    outros = sum(1 for x in d["dispositivos"] if x["tipo"] == "Outro" and not x.get("nome"))
     if celulares + outros:
         a.append(("info", f"{celulares + outros} aparelho(s) sem identificação clara",
                   "Confira se o número bate com os celulares, TVs e aparelhos da casa. "
@@ -519,10 +784,11 @@ def coletar(rapido=False, com_wifi=True):
     rede = ipaddress.ip_network(f"{d['meu_ip']}/24", strict=False)
     d["rede"] = str(rede)
 
-    print("[1/4] Procurando dispositivos (pode levar ~30 s)...")
+    print("[1/5] Procurando dispositivos (pode levar ~30 s)...")
     hosts = [str(h) for h in rede.hosts()]
     with ThreadPoolExecutor(max_workers=100) as ex:
-        responderam = {h for h, ok in zip(hosts, ex.map(pingar, hosts)) if ok}
+        ttls = {h: t for h, t in zip(hosts, ex.map(pingar, hosts)) if t}
+    responderam = set(ttls)
     arp = tabela_arp()
     ips = sorted((responderam | {i for i in arp if ipaddress.ip_address(i) in rede})
                  - {str(rede.broadcast_address), d["meu_ip"]},
@@ -531,7 +797,7 @@ def coletar(rapido=False, com_wifi=True):
         nomes = dict(zip(ips, ex.map(nome_do_host, ips)))
 
     alvos = ips if not rapido else [d["gateway"]] if d["gateway"] else []
-    print(f"[2/4] Verificando portas em {len(alvos)} dispositivo(s)...")
+    print(f"[2/5] Verificando portas em {len(alvos)} dispositivo(s)...")
     d["dispositivos"] = []
     for ip in ips:
         nome = nomes.get(ip, "")
@@ -539,17 +805,30 @@ def coletar(rapido=False, com_wifi=True):
             nome = ""
         if ip == d["meu_ip"]:
             nome = nome or d["hostname"]
-        disp = {"ip": ip, "mac": arp.get(ip, "—"), "nome": nome,
+        disp = {"ip": ip, "mac": arp.get(ip, "—"), "nome": nome, "ttl": ttls.get(ip),
                 "portas": escanear_portas(ip) if ip in alvos else None}
-        disp["tipo"] = tipo_dispositivo(disp, d["gateway"], d["meu_ip"])
         d["dispositivos"].append(disp)
 
-    print("[3/4] Lendo as portas em uso neste computador...")
+    print("[3/5] Identificando os aparelhos (fabricante, nome, sistema)...")
+    tabela = carregar_fabricantes(usar_internet="--sem-internet" not in sys.argv)
+    if not tabela:
+        print("      (lista de fabricantes indisponível: sem internet na 1ª execução)")
+    outros = [x for x in d["dispositivos"] if x["ip"] != d["meu_ip"]]
+    with ThreadPoolExecutor(max_workers=30) as ex:
+        respostas = dict(zip([x["ip"] for x in outros], ex.map(consultar_mdns, [x["ip"] for x in outros])))
+    for disp in d["dispositivos"]:
+        m = respostas.get(disp["ip"], {"nome": "", "servicos": set(), "modelo": ""})
+        disp["nome"] = disp["nome"] or m["nome"]
+        disp["servicos"], disp["modelo"] = m["servicos"], m["modelo"]
+        disp["fabricante"] = fabricante_do_mac(disp["mac"], tabela)
+        identificar(disp, d["gateway"], d["meu_ip"])
+
+    print("[4/5] Lendo as portas em uso neste computador...")
     d["portas_locais"] = agrupar_portas_locais(portas_locais())
 
     d["wifi"] = None
     if com_wifi:
-        print("[4/4] Analisando as redes Wi-Fi...")
+        print("[5/5] Analisando as redes Wi-Fi...")
         d["wifi"] = coletar_wifi()
 
     d["alertas"] = gerar_alertas(d)
@@ -575,6 +854,14 @@ def relatorio_texto(d):
     L += ["", "-" * 70, f" DISPOSITIVOS ENCONTRADOS: {len(d['dispositivos'])}", "-" * 70]
     for x in d["dispositivos"]:
         L.append(f"  {x['ip']:<16} {x['mac']:<18} {x['tipo']:<20} {x['nome']}")
+        extra = " | ".join(v for v in (
+            x.get("marca") and f"Marca: {x['marca']}",
+            not x.get("marca") and x.get("fabricante") and f"Fabricante: {x['fabricante']}",
+            x.get("sistema") and f"Sistema: {x['sistema']}",
+            x.get("modelo") and f"Modelo: {x['modelo']}",
+            x.get("servicos_txt") and f"Serviços: {x['servicos_txt']}") if v)
+        if extra:
+            L.append(f"  {'':<16} {extra}")
         L.append(f"  {'':<16} Portas: {descrever(x['portas'])}")
     L += ["", "-" * 70, " PORTAS EM USO NESTE COMPUTADOR", "-" * 70]
     for g in d["portas_locais"]:
@@ -605,8 +892,8 @@ def relatorio_texto(d):
 CORES_TIPO = {
     "Roteador": "#2563eb", "Este computador": "#0d9488", "Computador": "#14b8a6",
     "Celular / tablet": "#8b5cf6", "Câmera / DVR": "#f59e0b", "Impressora": "#64748b",
-    "TV / Chromecast": "#ec4899", "iPhone / iPad": "#a855f7", "Android (ADB ligado)": "#ef4444",
-    "Outro": "#94a3b8",
+    "TV / streaming": "#ec4899", "iPhone": "#6b7280", "iPad": "#9ca3af", "Mac": "#475569",
+    "Celular Android": "#22c55e", "Android (ADB ligado)": "#ef4444", "Outro": "#94a3b8",
 }
 
 CSS = """
@@ -707,10 +994,15 @@ def relatorio_html(d):
             portas = "<br>".join(
                 (f'<span class="ruim">{p}</span>' if p in PORTAS_DE_RISCO | {554, 37777}
                  else f"<b>{p}</b>") + f" {_e(PORTAS_COMUNS.get(p, ''))}" for p in x["portas"])
-        linhas.append(f'<tr><td class="mono">{_e(x["ip"])}</td>'
-                      f'<td><span class="tag" style="background:{cor}">{_e(x["tipo"])}</span></td>'
-                      f'<td>{_e(x["nome"]) or "—"}</td><td class="mono">{_e(x["mac"])}</td>'
-                      f'<td>{portas}</td></tr>')
+        fab = x.get("marca") or x.get("fabricante") or "—"
+        ident = "".join(f"<div>{v}</div>" for v in (
+            x["nome"] and f"<b>{_e(x['nome'])}</b>",
+            x.get("modelo") and f"Modelo: {_e(x['modelo'])}",
+            x.get("servicos_txt") and f'<span class="dica">{_e(x["servicos_txt"])}</span>') if v) or "—"
+        linhas.append(f'<tr><td class="mono">{_e(x["ip"])}<br><span class="dica">{_e(x["mac"])}</span></td>'
+                      f'<td><span class="tag" style="background:{cor}">{_e(x["tipo"])}</span>'
+                      f'<div class="dica" style="margin-top:3px">{_e(x.get("sistema", ""))}</div></td>'
+                      f'<td>{_e(fab)}</td><td>{ident}</td><td>{portas}</td></tr>')
 
     # --- alertas
     rot = {"alta": "Alta", "media": "Média", "info": "Informação"}
@@ -799,10 +1091,11 @@ def relatorio_html(d):
 <section><h2>Aparelhos conectados</h2>
 <div class="dois"><div class="donut" style="background:conic-gradient({', '.join(fatias)})">
 <span>{len(disp)}<small>aparelhos</small></span></div><ul class="leg">{legenda}</ul></div>
-<table style="margin-top:18px"><tr><th>IP</th><th>Tipo provável</th><th>Nome</th><th>MAC</th>
+<table style="margin-top:18px"><tr><th>IP / MAC</th><th>Tipo e sistema</th><th>Marca</th><th>Identificação</th>
 <th>Portas abertas</th></tr>{''.join(linhas)}</table>
-<p class="dica">"Celular / tablet" = aparelho com MAC privado (aleatório). O tipo é uma estimativa
-baseada nas portas abertas e no MAC.</p></section>
+<p class="dica">O tipo é uma estimativa feita com várias pistas: fabricante do MAC, nome anunciado
+pelo aparelho (mDNS), serviços oferecidos, portas abertas e TTL. Celulares com "MAC privado" escondem o
+fabricante; nesses casos o nome e os serviços ajudam a identificar.</p></section>
 
 {html_wifi}
 
@@ -812,7 +1105,7 @@ baseada nas portas abertas e no MAC.</p></section>
 <table><tr><th>Prot.</th><th>Porta</th><th>Programa</th><th>Para que serve</th><th>Alcance</th>
 <th>Endereços</th></tr>{linhas_locais}</table></section>
 
-<footer>Gerado por scan_rede_simples.py · use apenas na sua própria rede</footer>
+<footer>Gerado por scan_rede_simples.py v{VERSAO} · use apenas na sua própria rede</footer>
 </div></body></html>"""
 
 
