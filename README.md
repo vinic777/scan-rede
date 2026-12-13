@@ -4,6 +4,10 @@ Script em Python que audita a sua rede doméstica e gera um relatório gráfico 
 
 Não precisa instalar nada: usa só a biblioteca padrão do Python.
 
+![Exemplo do relatório gráfico](docs/relatorio-exemplo.png)
+
+*Exemplo do relatório com dados fictícios.*
+
 ## O que ele faz
 
 - Descobre o endereço do **roteador** (gateway) e o IP do seu computador
@@ -47,6 +51,10 @@ Para listar as redes Wi-Fi, o Windows exige permissão de localização:
 
 Use apenas em redes que são suas ou que você tem autorização para analisar.
 Os relatórios contêm dados da sua rede (IPs, MACs, nome do Wi-Fi): **não publique esses arquivos**.
+
+## Licença
+
+Distribuído sob a licença MIT. Veja o arquivo [LICENSE](LICENSE).
 
 ## Autor
 
